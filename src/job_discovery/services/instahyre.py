@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -7,6 +8,7 @@ from urllib.parse import urlparse
 
 MIN_APPLICATION_TARGET = 50
 MAX_APPLICATION_LIMIT = 100
+SEARCH_KEYWORDS = ("Python", "AWS", "django", "FastAPI", "AI")
 
 INSTAHYRE_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -96,10 +98,10 @@ def _select_page(page: Any, number: int) -> None:
     page.wait_for_timeout(1_500)
 
 
-def _search_python_jobs(page: Any) -> None:
+def _search_jobs(page: Any, keyword: str) -> None:
     search = page.get_by_role("textbox", name="Enter skills or title, e.g Java, C++")
     search.wait_for(state="visible", timeout=20_000)
-    search.fill("Python")
+    search.fill(keyword)
     page.get_by_role("button", name="Search").evaluate(
         """element => {
           let scope = window.angular && window.angular.element(element).scope();
@@ -229,15 +231,20 @@ def run_instahyre_applications(
     output.mkdir(parents=True, exist_ok=True)
     results: list[InstahyreResult] = []
     seen: set[int] = set()
+    attempted: set[int] = set()
     submitted = 0
+    eligible = 0
+    search_url = (
+        "https://www.instahyre.com/candidate/opportunities/"
+        f"?company_size=0&job_type=0&search=true&years={candidate_years}"
+    )
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         context = browser.new_context(storage_state=str(storage_state), user_agent=user_agent)
         page = context.new_page()
         page.goto(
-            "https://www.instahyre.com/candidate/opportunities/"
-            "?company_size=0&job_type=0&search=true&years=6",
+            search_url,
             wait_until="domcontentloaded",
             timeout=30_000,
         )
@@ -247,92 +254,109 @@ def run_instahyre_applications(
                 "Instahyre session is not authenticated; refresh INSTAHYRE_STORAGE_STATE_JSON"
             )
 
-        _search_python_jobs(page)
-
-        for page_number in range(1, max_search_pages + 1):
-            if page_number > 1:
-                _select_page(page, page_number)
-            cards = _job_cards(page)
-            if not cards:
+        for keyword in SEARCH_KEYWORDS:
+            if submitted >= limit or eligible >= limit:
                 break
+            if keyword != SEARCH_KEYWORDS[0]:
+                page.goto(search_url, wait_until="domcontentloaded", timeout=30_000)
+            _search_jobs(page, keyword)
 
-            candidates: list[tuple[dict[str, Any], str]] = []
-            for job in cards:
-                job_id = int(job["id"])
-                if job_id in seen or not job.get("locationMatch"):
-                    continue
-                seen.add(job_id)
-                try:
-                    details = page.request.get(
-                        f"https://www.instahyre.com/api/v1/employer_public_jobs/{job_id}"
-                    ).json()
-                    opportunity_url = details.get("opportunity_url")
-                    if opportunity_url:
-                        job["url"] = f"https://www.instahyre.com{opportunity_url}"
-                    if not job.get("url"):
-                        raise RuntimeError("Job details did not provide a public URL")
-                except Exception as exc:
-                    results.append(
-                        InstahyreResult(
-                            job_id=job_id,
+            keyword_seen: set[int] = set()
+            for page_number in range(1, max_search_pages + 1):
+                if page_number > 1:
+                    _select_page(page, page_number)
+                cards = _job_cards(page)
+                if not cards:
+                    break
+
+                candidates: list[tuple[dict[str, Any], str]] = []
+                for job in cards:
+                    job_id = int(job["id"])
+                    if (
+                        job_id in keyword_seen
+                        or job_id in attempted
+                        or not job.get("locationMatch")
+                    ):
+                        continue
+                    keyword_seen.add(job_id)
+                    seen.add(job_id)
+                    try:
+                        details = page.request.get(
+                            f"https://www.instahyre.com/api/v1/employer_public_jobs/{job_id}"
+                        ).json()
+                        opportunity_url = details.get("opportunity_url")
+                        if opportunity_url:
+                            job["url"] = f"https://www.instahyre.com{opportunity_url}"
+                        if not job.get("url"):
+                            raise RuntimeError("Job details did not provide a public URL")
+                    except Exception as exc:
+                        results.append(
+                            InstahyreResult(
+                                job_id=job_id,
+                                company=job.get("company", ""),
+                                title=job.get("title", ""),
+                                location=job.get("location", ""),
+                                url=job.get("url", ""),
+                                experience=None,
+                                status="failed",
+                                error=str(exc),
+                            )
+                        )
+                        continue
+                    if details.get("applied_on"):
+                        continue
+                    minimum = details.get("workex_min")
+                    maximum = details.get("workex_max")
+                    experience = (
+                        f"{minimum}-{maximum}"
+                        if minimum is not None and maximum is not None
+                        else None
+                    )
+                    searchable = " ".join(
+                        [
+                            str(details.get("description") or ""),
+                            " ".join(details.get("keywords") or []),
+                        ]
+                    )
+                    if not re.search(rf"\b{re.escape(keyword)}\b", searchable, re.IGNORECASE):
+                        continue
+                    if not experience_includes(experience, candidate_years):
+                        continue
+                    candidates.append((job, experience or ""))
+
+                for job, experience in candidates:
+                    if submitted >= limit or (dry_run and eligible >= limit):
+                        break
+                    attempted.add(int(job["id"]))
+                    if dry_run:
+                        eligible += 1
+                        result = InstahyreResult(
+                            job_id=job.get("id"),
                             company=job.get("company", ""),
                             title=job.get("title", ""),
                             location=job.get("location", ""),
                             url=job.get("url", ""),
-                            experience=None,
-                            status="failed",
-                            error=str(exc),
+                            experience=experience,
+                            status="eligible",
                         )
-                    )
-                    continue
-                if details.get("applied_on"):
-                    continue
-                minimum = details.get("workex_min")
-                maximum = details.get("workex_max")
-                experience = (
-                    f"{minimum}-{maximum}" if minimum is not None and maximum is not None else None
-                )
-                searchable = " ".join(
-                    [
-                        str(details.get("description") or ""),
-                        " ".join(details.get("keywords") or []),
-                    ]
-                )
-                if "python" not in searchable.casefold():
-                    continue
-                if not experience_includes(experience, candidate_years):
-                    continue
-                candidates.append((job, experience or ""))
-
-            for job, experience in candidates:
-                if submitted >= limit or (dry_run and len(results) >= limit):
+                    else:
+                        result = _apply(page, job, experience)
+                    results.append(result)
+                    if result.status == "submitted":
+                        submitted += 1
+                if submitted >= limit or (dry_run and eligible >= limit):
                     break
-                if dry_run:
-                    result = InstahyreResult(
-                        job_id=job.get("id"),
-                        company=job.get("company", ""),
-                        title=job.get("title", ""),
-                        location=job.get("location", ""),
-                        url=job.get("url", ""),
-                        experience=experience,
-                        status="eligible",
-                    )
-                else:
-                    result = _apply(page, job, experience)
-                results.append(result)
-                if result.status == "submitted":
-                    submitted += 1
-            if submitted >= limit or (dry_run and len(results) >= limit):
-                break
 
-            # Application navigation leaves the search page; return before selecting another page.
-            page.goto(
-                "https://www.instahyre.com/candidate/opportunities/"
-                "?company_size=0&job_type=0&search=true&years=6",
-                wait_until="domcontentloaded",
-                timeout=30_000,
-            )
-            _search_python_jobs(page)
+                if dry_run or not candidates or page_number == max_search_pages:
+                    continue
+
+                # Return to the search after visiting application pages.
+                page.goto(
+                    search_url,
+                    wait_until="domcontentloaded",
+                    timeout=30_000,
+                )
+                _search_jobs(page, keyword)
 
         browser.close()
 
@@ -341,6 +365,7 @@ def run_instahyre_applications(
         totals[result.status] = totals.get(result.status, 0) + 1
     report = {
         "candidate_years": candidate_years,
+        "search_keywords": SEARCH_KEYWORDS,
         "dry_run": dry_run,
         "limit": limit,
         "minimum_application_target": MIN_APPLICATION_TARGET,
@@ -367,7 +392,9 @@ def main() -> None:
     parser.add_argument("--capture-session", action="store_true")
     args = parser.parse_args()
     if not MIN_APPLICATION_TARGET <= args.limit <= MAX_APPLICATION_LIMIT:
-        parser.error(f"--limit must be between {MIN_APPLICATION_TARGET} and {MAX_APPLICATION_LIMIT}")
+        parser.error(
+            f"--limit must be between {MIN_APPLICATION_TARGET} and {MAX_APPLICATION_LIMIT}"
+        )
     if args.capture_session:
         capture_instahyre_storage_state(Path(args.storage_state))
         return
