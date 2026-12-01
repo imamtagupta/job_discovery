@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       limit:
-        description: Maximum verified applications for this run
+        description: Maximum verified applications for this run (50 to 100)
         required: false
         default: "100"
       dry_run:

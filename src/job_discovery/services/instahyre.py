@@ -5,6 +5,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+MIN_APPLICATION_TARGET = 50
+MAX_APPLICATION_LIMIT = 100
+
 INSTAHYRE_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
@@ -206,7 +209,7 @@ def run_instahyre_applications(
     *,
     storage_state: Path,
     output: Path,
-    limit: int = 100,
+    limit: int = MAX_APPLICATION_LIMIT,
     candidate_years: int = 6,
     max_search_pages: int = 20,
     dry_run: bool = False,
@@ -340,6 +343,10 @@ def run_instahyre_applications(
         "candidate_years": candidate_years,
         "dry_run": dry_run,
         "limit": limit,
+        "minimum_application_target": MIN_APPLICATION_TARGET,
+        "applications_short_of_target": (
+            None if dry_run else max(0, MIN_APPLICATION_TARGET - totals.get("submitted", 0))
+        ),
         "reviewed": len(seen),
         "results": totals,
         "applications": [asdict(result) for result in results],
@@ -352,15 +359,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the Instahyre application workflow")
     parser.add_argument("--storage-state", default="instahyre-storage-state.json")
     parser.add_argument("--artifacts", default="instahyre-application-artifacts")
-    parser.add_argument("--limit", type=int, default=100)
+    parser.add_argument("--limit", type=int, default=MAX_APPLICATION_LIMIT)
     parser.add_argument("--candidate-years", type=int, default=6)
     parser.add_argument("--max-search-pages", type=int, default=20)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--user-agent", default=INSTAHYRE_USER_AGENT)
     parser.add_argument("--capture-session", action="store_true")
     args = parser.parse_args()
-    if not 1 <= args.limit <= 100:
-        parser.error("--limit must be between 1 and 100")
+    if not MIN_APPLICATION_TARGET <= args.limit <= MAX_APPLICATION_LIMIT:
+        parser.error(f"--limit must be between {MIN_APPLICATION_TARGET} and {MAX_APPLICATION_LIMIT}")
     if args.capture_session:
         capture_instahyre_storage_state(Path(args.storage_state))
         return
