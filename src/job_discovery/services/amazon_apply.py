@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import re
 from pathlib import Path
 from urllib.parse import urlencode, urlparse
@@ -9,6 +10,7 @@ from urllib.parse import urlencode, urlparse
 from playwright.sync_api import Page, TimeoutError, sync_playwright
 
 BASE = "https://www.amazon.jobs"
+APPLICATIONS_URL = f"{BASE}/en-US/applicant"
 TARGET = 20
 TITLE = re.compile(r"\b(?:SDE|software dev(?:elopment)? engineer)\b", re.I)
 ANSWERS = {
@@ -131,12 +133,53 @@ def apply(page: Page, job_id: str, url: str, dry_run: bool) -> str:
     return "unverified_submission"
 
 
+def capture_session(output: Path) -> None:
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=False)
+        context = browser.new_context()
+        page = context.new_page()
+        page.goto(APPLICATIONS_URL, wait_until="domcontentloaded")
+        print(
+            "Sign in to Amazon Jobs. Capture will save when the application dashboard opens.",
+            flush=True,
+        )
+        page.wait_for_url(
+            re.compile(r"^https://www\.amazon\.jobs/(?:[\w-]+/)?applicant/?(?:[?#].*)?$"),
+            timeout=600000,
+        )
+        page.get_by_text("Software Development Engineer 2", exact=False).first.wait_for(
+            timeout=120000
+        )
+        state = context.storage_state()
+
+        def is_amazon_jobs(host: str) -> bool:
+            return host == "amazon.jobs" or host.endswith(".amazon.jobs")
+
+        state["cookies"] = [
+            cookie for cookie in state["cookies"] if is_amazon_jobs(cookie["domain"].lstrip("."))
+        ]
+        state["origins"] = [
+            origin
+            for origin in state["origins"]
+            if is_amazon_jobs(urlparse(origin["origin"]).hostname or "")
+        ]
+        if not state["cookies"]:
+            raise RuntimeError("No Amazon Jobs session cookies found.")
+        with os.fdopen(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
+            json.dump(state, handle)
+        print("Amazon Jobs session captured.", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--storage-state", type=Path)
     parser.add_argument("--report", type=Path, default=Path("amazon-applications.json"))
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--capture-session", type=Path)
     args = parser.parse_args()
+    if args.capture_session:
+        capture_session(args.capture_session)
+        return
     if not args.dry_run and not args.storage_state:
         parser.error("--storage-state is required for live submissions")
     results = []
@@ -146,9 +189,16 @@ def main() -> None:
         context = browser.new_context(storage_state=args.storage_state)
         search_page, application_page = context.new_page(), context.new_page()
         if not args.dry_run:
-            application_page.goto(f"{BASE}/applicant/dashboard/applications")
-            if urlparse(application_page.url).hostname != "www.amazon.jobs":
-                raise RuntimeError("Amazon sign-in required. Refresh the browser state secret.")
+            application_page.goto(APPLICATIONS_URL, wait_until="domcontentloaded")
+            try:
+                application_page.get_by_text(
+                    "Software Development Engineer 2", exact=False
+                ).first.wait_for(timeout=15000)
+            except TimeoutError:
+                host = urlparse(application_page.url).hostname
+                raise RuntimeError(
+                    f"Amazon applicant session not verified (host: {host})."
+                ) from None
         for job_id, url in discover(search_page):
             try:
                 status = apply(application_page, job_id, url, args.dry_run)
