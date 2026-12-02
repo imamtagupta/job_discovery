@@ -176,18 +176,39 @@ def main() -> None:
     parser.add_argument("--report", type=Path, default=Path("amazon-applications.json"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--capture-session", type=Path)
+    parser.add_argument("--profile-dir", type=Path)
+    parser.add_argument("--sign-in", action="store_true")
     args = parser.parse_args()
     if args.capture_session:
         capture_session(args.capture_session)
         return
-    if not args.dry_run and not args.storage_state:
-        parser.error("--storage-state is required for live submissions")
+    if args.sign_in and not args.profile_dir:
+        parser.error("--sign-in requires --profile-dir")
+    if args.profile_dir and args.storage_state:
+        parser.error("Use either --profile-dir or --storage-state")
+    if not args.dry_run and not (args.storage_state or args.profile_dir):
+        parser.error("Live submissions require --storage-state or --profile-dir")
     results = []
     submitted = 0
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        context = browser.new_context(storage_state=args.storage_state)
+        if args.profile_dir:
+            args.profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            context = playwright.chromium.launch_persistent_context(
+                args.profile_dir, channel="chrome", headless=False
+            )
+        else:
+            browser = playwright.chromium.launch()
+            context = browser.new_context(storage_state=args.storage_state)
         search_page, application_page = context.new_page(), context.new_page()
+        if args.sign_in:
+            application_page.goto(APPLICATIONS_URL, wait_until="domcontentloaded")
+            print("Sign in to Amazon Jobs in Chrome. Waiting for My applications.", flush=True)
+            application_page.get_by_text(
+                "Software Development Engineer 2", exact=False
+            ).first.wait_for(timeout=600000)
+            context.close()
+            print("Amazon Jobs sign-in verified.", flush=True)
+            return
         if not args.dry_run:
             application_page.goto(APPLICATIONS_URL, wait_until="domcontentloaded")
             try:
@@ -208,6 +229,7 @@ def main() -> None:
             submitted += status == "submitted"
             if submitted >= TARGET or (args.dry_run and len(results) >= TARGET):
                 break
+        context.close()
     args.report.write_text(
         json.dumps(
             {
