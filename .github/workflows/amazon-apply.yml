@@ -1,0 +1,55 @@
+name: Daily Amazon India SDE applications
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview listings without applying
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: amazon-india-applications
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install '.[applications]'
+          python -m playwright install --with-deps chromium
+      - name: Run Amazon applications
+        env:
+          AMAZON_STORAGE_STATE_JSON: ${{ secrets.AMAZON_STORAGE_STATE_JSON }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            python -m job_discovery.services.amazon_apply --dry-run
+            exit
+          fi
+          if [ -z "$AMAZON_STORAGE_STATE_JSON" ]; then
+            echo "::error::Configure the AMAZON_STORAGE_STATE_JSON repository secret."
+            exit 1
+          fi
+          umask 077
+          state="$(mktemp)"
+          trap 'rm -f "$state"' EXIT
+          printf '%s' "$AMAZON_STORAGE_STATE_JSON" > "$state"
+          python -m job_discovery.services.amazon_apply --storage-state "$state"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: amazon-applications-${{ github.run_number }}
+          path: amazon-applications.json
+          if-no-files-found: ignore
